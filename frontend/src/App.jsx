@@ -2,13 +2,14 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 
 const STAGES = [
   { id: "迁程眉", hint: "开程与客机入档" },
-  { id: "客机档", hint: "源侧客机名册" },
+  { id: "争机证", hint: "双活同机留证·世代同屏" },
+  { id: "客机档", hint: "源侧客机名册·可迁徽只读" },
   { id: "预拷流水", hint: "首轮页流入轨" },
   { id: "脏页环", hint: "迭代追赶到收敛" },
   { id: "切轨窗", hint: "短窗停机切轨" },
   { id: "认领席", hint: "对端起卷认领" },
   { id: "页差帘", hint: "源对端页账" },
-  { id: "迁成核", hint: "四位同票核对" },
+  { id: "迁成核", hint: "四位同票+争机证核对" },
 ];
 
 async function api(path, opts) {
@@ -25,6 +26,17 @@ function say(path, r) {
   if (path === "/迁面卸净") return { text: `迁面已卸净 · 世代 ${r.迁面世代 ?? "—"}` };
   if (path === "/纳入客机") return { text: r.msg || `已纳入客机 ${r.纳入 ?? ""}`.trim() };
   if (path === "/开迁程") return { text: `迁程 ${r.程号} 已开 · 预拷 ${r.流水号}` };
+  if (path === "/争机/开迁闸") {
+    return r.race === "race_ok"
+      ? { text: `坐稳一椅 · ${r.入口令牌} · 程 ${r.程号} · 世代 ${r.争机世代} · ${r.锁序}`, bad: false }
+      : { text: `${r.err} · ${r.race} · 证 ${r.争机证 ?? "—"}`, bad: true };
+  }
+  if (path === "/争机/揭证") {
+    return { text: `证 ${r.证号} 已揭 · ${r.因} · 世代 ${r.争机世代}` };
+  }
+  if (path === "/争机/清残") {
+    return { text: `半写已清 · 占席 ${r.清占席} · 认领 ${r.清认领}` };
+  }
   if (path === "/追赶一轮") {
     return {
       text: `第 ${r.迭代} 轮 · 脏页 ${r.脏页数} · ${r.收敛 === "是" ? "已收敛" : "未收敛"}`,
@@ -66,6 +78,10 @@ function Sheet({ rows, cols }) {
   );
 }
 
+function 小节标题({ children }) {
+  return <h3 className="subhead">{children}</h3>;
+}
+
 export default function App() {
   const [stage, setStage] = useState("迁程眉");
   const [data, setData] = useState(null);
@@ -88,6 +104,7 @@ export default function App() {
   };
 
   const 核 = data?.迁成核;
+  const 争机分核 = 核?.争机证;
 
   const panel = useMemo(() => {
     if (!data) return <p className="empty">加载中…</p>;
@@ -100,12 +117,52 @@ export default function App() {
             <button onClick={() => act("/开迁程", { 机号: "机甲", 源宿: "宿甲", 对端宿: "宿乙" })}>开迁程</button>
             <button onClick={() => act("/零一主链")}>一键主链</button>
           </div>
-          <Sheet rows={data.迁程} cols={["程号", "机号", "源宿", "对端宿", "世代", "态"]} />
+          <小节标题>入口令牌（同机甲乙两枚，分匣保管）</小节标题>
+          <Sheet rows={data.入口令牌} cols={["令牌", "机号", "保管位", "态"]} />
+          <小节标题>可迁徽（后端裁决，前端只读，不许加减）</小节标题>
+          <div className="badge-row">
+            {data.客机.map((g) => (
+              <span className={`badge ${g.可迁徽 === "亮" ? "on" : "off"}`} key={g.机号}>
+                {g.机号} · 可迁徽{g.可迁徽}
+              </span>
+            ))}
+          </div>
+          <小节标题>认领席 · 争机占席（一把椅子只准一块名牌）</小节标题>
+          <Sheet rows={data.争机占席} cols={["机号", "程号", "令牌", "争机世代", "态"]} />
+          <div className="ops">
+            <button
+              className="primary"
+              onClick={() => act("/争机/开迁闸", { 机号: "机甲", 入口令牌: "令-机甲-甲", 锁序: "客先" })}
+            >
+              甲令牌开迁（客先）
+            </button>
+            <button
+              onClick={() => act("/争机/开迁闸", { 机号: "机甲", 入口令牌: "令-机甲-乙", 锁序: "席先" })}
+            >
+              乙令牌开迁（席先）
+            </button>
+            <button onClick={() => act("/争机/揭证", { 机号: "机甲", 入口令牌: "令-机甲-甲" })}>揭争机证</button>
+            <button onClick={() => act("/争机/清残", { 机号: "机甲" })}>清半写残</button>
+          </div>
+          <小节标题>迁程条（未完成也未作废时，活程只准一份）</小节标题>
+          <Sheet rows={data.迁程} cols={["程号", "机号", "源宿", "对端宿", "世代", "态", "入口令牌", "争机世代"]} />
+        </>
+      );
+    }
+    if (stage === "争机证") {
+      return (
+        <>
+          <小节标题>争机证 · 双活同机必留证（机号与争机世代同屏，甲乙令牌同列）</小节标题>
+          <Sheet
+            rows={data.争机证}
+            cols={["证号", "机号", "争机世代", "甲令牌", "乙令牌", "胜者令牌", "败者令牌", "因", "态", "刻"]}
+          />
         </>
       );
     }
     if (stage === "客机档") {
-      return <Sheet rows={data.客机} cols={["机号", "名文", "内存页估", "态"]} />;
+      // 可迁徽只由后端裁决，前端只读展示，不许加减
+      return <Sheet rows={data.客机} cols={["机号", "名文", "内存页估", "态", "可迁徽"]} />;
     }
     if (stage === "预拷流水") {
       return <Sheet rows={data.预拷} cols={["流水号", "程号", "轮次", "页数", "字节估"]} />;
@@ -136,7 +193,7 @@ export default function App() {
           <div className="ops">
             <button className="primary" onClick={() => act("/对端认领起卷", {})}>对端认领起卷</button>
           </div>
-          <Sheet rows={data.认领} cols={["席号", "程号", "对端卷号", "态"]} />
+          <Sheet rows={data.认领} cols={["席号", "机号", "程号", "对端卷号", "态"]} />
         </>
       );
     }
@@ -162,17 +219,42 @@ export default function App() {
               </div>
             ))}
           </div>
+          <小节标题>争机证分核（双活同机必须能指认）</小节标题>
+          <div className="meter">
+            <div className="cell">
+              <strong>双活同机</strong>
+              <span className={争机分核?.通过 ? "pass" : "fail"}>
+                {(争机分核?.双活同机?.length && 争机分核.双活同机.join("、")) || "无"}
+              </span>
+            </div>
+            <div className="cell">
+              <strong>半写占位</strong>
+              <span className={争机分核?.半写占位?.length ? "fail" : "pass"}>
+                {(争机分核?.半写占位?.length && 争机分核.半写占位.join("、")) || "无"}
+              </span>
+            </div>
+            <div className="cell">
+              <strong>未揭证</strong>
+              <span className={争机分核?.未揭证?.length ? "fail" : "pass"}>
+                {(争机分核?.未揭证?.length && 争机分核.未揭证.join("、")) || "无"}
+              </span>
+            </div>
+            <div className="cell">
+              <strong>争机裁决</strong>
+              <span className={争机分核?.通过 ? "pass" : "fail"}>{争机分核?.通过 ? "通过" : 争机分核?.因 || "未通过"}</span>
+            </div>
+          </div>
         </>
       );
     }
     return null;
-  }, [stage, data, 核]);
+  }, [stage, data, 核, 争机分核]);
 
   return (
     <div className="app">
       <aside className="hero">
         <h1 className="brand">活迁</h1>
-        <p className="lead">预拷入轨，脏页追赶，短窗切轨，对端起卷。迁程与页账同票可核。</p>
+        <p className="lead">预拷入轨，脏页追赶，短窗切轨，对端起卷。双程争机一椅一名牌，争机证与页账同票可核。</p>
         <nav className="spine" aria-label="迁程站点">
           {STAGES.map((s) => (
             <button

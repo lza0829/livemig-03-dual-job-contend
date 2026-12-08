@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+data-smoke/
+*.db
+
+# Node / 前端
+node_modules/
+dist/
+.npm-cache/
+
+# 本地验证临时库
+/tmp/

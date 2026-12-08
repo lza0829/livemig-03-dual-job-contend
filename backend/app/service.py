@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from app.db import connect, rows
+from app.modules.双程争机互斥 import dual_job_gate
 from app.seed import 预置目录, 初始化库
 
 
@@ -14,8 +15,12 @@ def _next(con, prefix: str, table: str, col: str) -> str:
 
 def 总览() -> dict:
     con = connect()
+    客机 = rows(con, "SELECT * FROM 客机档 ORDER BY 机号")
+    for g in 客机:
+        # 可迁徽只由后端裁决，前端只许点亮不许加减
+        g["可迁徽"] = "亮" if dual_job_gate.可迁徽(con, g["机号"]) else "灭"
     out = {
-        "客机": rows(con, "SELECT * FROM 客机档 ORDER BY 机号"),
+        "客机": 客机,
         "迁程": rows(con, "SELECT * FROM 迁程条 ORDER BY 程号"),
         "预拷": rows(con, "SELECT * FROM 预拷流水 ORDER BY 流水号"),
         "脏页": rows(con, "SELECT * FROM 脏页环 ORDER BY 环号"),
@@ -23,6 +28,9 @@ def 总览() -> dict:
         "认领": rows(con, "SELECT * FROM 认领席 ORDER BY 席号"),
         "页差": rows(con, "SELECT * FROM 页差帘 ORDER BY 帘号"),
         "空桩": [r["名"] for r in rows(con, "SELECT 名 FROM 空桩名录 ORDER BY 名")],
+        "入口令牌": rows(con, "SELECT * FROM 入口令牌 ORDER BY 机号,保管位"),
+        "争机占席": rows(con, "SELECT * FROM 争机占席 ORDER BY 机号"),
+        "争机证": dual_job_gate.争机证一览(con),
         "迁成核": 迁成核(con),
     }
     con.close()
@@ -49,7 +57,9 @@ def 迁成核(con=None) -> dict:
     切轨已合 = bool(窗 and 窗[0]["态"] == "合")
     席 = rows(con, "SELECT * FROM 认领席 WHERE 程号=? ORDER BY 席号 DESC LIMIT 1", (程号,))
     对端已起 = bool(席 and 席[0]["态"] == "起")
-    通过 = 预拷已入 and 追赶收敛 and 切轨已合 and 对端已起
+    # 争机证分核：双活同机/半写占位/未揭证必须能指认，核不出来则整笔错
+    争机 = dual_job_gate.争机核(con)
+    通过 = 预拷已入 and 追赶收敛 and 切轨已合 and 对端已起 and 争机["通过"]
     out = {
         "通过": 通过,
         "程号": 程号,
@@ -57,7 +67,8 @@ def 迁成核(con=None) -> dict:
         "追赶收敛": 追赶收敛,
         "切轨已合": 切轨已合,
         "对端已起": 对端已起,
-        "原因": "" if 通过 else "迁程未齐：需预拷→收敛→切轨合→对端起",
+        "争机证": 争机,
+        "原因": "" if 通过 else ("迁程未齐：需预拷→收敛→切轨合→对端起" if not (预拷已入 and 追赶收敛 and 切轨已合 and 对端已起) else 争机["因"]),
     }
     if own:
         con.close()
@@ -66,10 +77,23 @@ def 迁成核(con=None) -> dict:
 
 def 迁面卸净() -> dict:
     con = connect()
-    for t in ("页差帘", "认领席", "切轨窗", "脏页环", "预拷流水", "迁程条", "客机档"):
+    for t in ("页差帘", "认领席", "切轨窗", "脏页环", "预拷流水", "迁程条", "客机档",
+              "争机证", "争机占席", "争机锁"):
         con.execute(f"DELETE FROM {t}")
     gen = int(con.execute("SELECT 值 FROM 元 WHERE 键='迁面世代'").fetchone()["值"]) + 1
     con.execute("UPDATE 元 SET 值=? WHERE 键='迁面世代'", (str(gen),))
+    con.execute("UPDATE 元 SET 值='0' WHERE 键 LIKE '争机世代:%'")
+    con.commit()
+    # 卸净后重新纳入客机与入口令牌（分匣保管）
+    con.close()
+    纳入客机()
+    con = connect()
+    from app.seed import 确保同机令牌
+    for 机号 in [r["机号"] for r in rows(con, "SELECT 机号 FROM 客机档")]:
+        确保同机令牌(con, 机号)
+        con.execute(
+            "INSERT OR IGNORE INTO 元(键,值) VALUES (?, '0')", (f"争机世代:{机号}",)
+        )
     con.commit()
     con.close()
     return {"ok": True, "迁面世代": gen}
@@ -92,34 +116,11 @@ def 纳入客机() -> dict:
     return {"ok": True, "纳入": len(data)}
 
 
-def 开迁程(机号: str = "机甲", 源宿: str = "宿甲", 对端宿: str = "宿乙") -> dict:
-    con = connect()
-    g = rows(con, "SELECT * FROM 客机档 WHERE 机号=?", (机号,))
-    if not g:
-        con.close()
-        return {"ok": False, "err": "无此客机"}
-    if g[0]["态"] == "迁中":
-        con.close()
-        return {"ok": False, "err": "客机已在迁中"}
-    活 = rows(con, "SELECT * FROM 迁程条 WHERE 机号=? AND 态 NOT IN ('成','废')", (机号,))
-    if 活:
-        con.close()
-        return {"ok": False, "err": "同机已有未完迁程"}
-    程号 = _next(con, "程", "迁程条", "程号")
-    页 = int(g[0]["内存页估"])
-    con.execute(
-        "INSERT INTO 迁程条(程号,机号,源宿,对端宿,世代,态) VALUES (?,?,?,?,1,?)",
-        (程号, 机号, 源宿, 对端宿, "预拷"),
-    )
-    con.execute("UPDATE 客机档 SET 态='迁中' WHERE 机号=?", (机号,))
-    流水号 = _next(con, "流", "预拷流水", "流水号")
-    con.execute(
-        "INSERT INTO 预拷流水(流水号,程号,轮次,页数,字节估) VALUES (?,?,?,?,?)",
-        (流水号, 程号, 1, 页, 页 * 4096),
-    )
-    con.commit()
-    con.close()
-    return {"ok": True, "程号": 程号, "流水号": 流水号}
+def 开迁程(机号: str = "机甲", 源宿: str = "宿甲", 对端宿: str = "宿乙",
+           入口令牌: str | None = None, 锁序: str = "客先") -> dict:
+    # 统一从争机互斥闸入口；缺令牌时取本机甲匣令牌（同窗对撞须显式持令牌）
+    令牌 = 入口令牌 or dual_job_gate.默认令牌(机号)
+    return dual_job_gate.开迁闸(机号, 源宿, 对端宿, 令牌, 锁序)
 
 
 def 追赶一轮(程号: str | None = None) -> dict:
@@ -199,8 +200,8 @@ def 对端认领起卷(程号: str | None = None) -> dict:
     席号 = _next(con, "席", "认领席", "席号")
     卷号 = f"卷-{程['对端宿']}-{程号}"
     con.execute(
-        "INSERT INTO 认领席(席号,程号,对端卷号,态) VALUES (?,?,?,?)",
-        (席号, 程号, 卷号, "起"),
+        "INSERT INTO 认领席(席号,程号,机号,对端卷号,态) VALUES (?,?,?,?,?)",
+        (席号, 程号, 程["机号"], 卷号, "起"),
     )
     帘号 = _next(con, "帘", "页差帘", "帘号")
     con.execute(
@@ -208,6 +209,8 @@ def 对端认领起卷(程号: str | None = None) -> dict:
         (帘号, 程号, 源页, 对端页, abs(源页 - 对端页)),
     )
     con.execute("UPDATE 迁程条 SET 态='成' WHERE 程号=?", (程号,))
+    # 迁成放椅：占席释放（保留行做账），可迁徽重新可亮
+    con.execute("UPDATE 争机占席 SET 态='放' WHERE 机号=? AND 态='占'", (程["机号"],))
     con.commit()
     核 = 迁成核(con)
     con.close()
